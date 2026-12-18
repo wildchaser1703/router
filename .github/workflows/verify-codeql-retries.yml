@@ -37,4 +37,4 @@ jobs:
           fi
       - name: Keep the first attempt active for the overlap check
         if: github.run_attempt == '1'
-        run: sleep 120
+        run: sleep 35
