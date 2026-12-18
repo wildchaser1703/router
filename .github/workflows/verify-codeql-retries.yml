@@ -5,11 +5,14 @@ on:
 permissions:
   contents: read
 
-# Control using the previous group with pushes standing in for PR 727.
-# Only newer revisions of the same PR should displace a queued or running scan.
+# Use fork pushes as PR 727 for the scheduler check. The evaluator below reads the actual PR YAML.
+# A retry uses the original SHA and must not displace the latest PR scan.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ 727 || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1'
+      && format('pr-{0}', 727)
+      || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
 
 jobs:
   probe:
@@ -19,14 +22,19 @@ jobs:
       - name: Log the concurrency decision
         env:
           GROUP: >-
-            ${{ github.workflow }}-${{ github.event_name }}-${{ 727 || github.run_id }}
-          CANCEL: ${{ github.event_name == 'push' }}
+            ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1' && format('pr-{0}', 727) || format('run-{0}', github.run_id) }}
+          CANCEL: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
           PR_NUMBER: '727'
         run: |
           set -euo pipefail
           echo "event=$GITHUB_EVENT_NAME sha=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT group=$GROUP cancel=$CANCEL"
-          test "$GROUP" = "$GITHUB_WORKFLOW-push-$PR_NUMBER"
-          test "$CANCEL" = true
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            test "$GROUP" = "$GITHUB_WORKFLOW-pr-$PR_NUMBER"
+            test "$CANCEL" = true
+          else
+            test "$GROUP" = "$GITHUB_WORKFLOW-run-$GITHUB_RUN_ID"
+            test "$CANCEL" = false
+          fi
       - name: Keep the first attempt active for the overlap check
         if: github.run_attempt == '1'
         run: sleep 120
