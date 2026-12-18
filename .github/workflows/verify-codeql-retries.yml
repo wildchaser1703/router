@@ -1,0 +1,126 @@
+name: CodeQL retry probe
+on:
+  push:
+    branches: [ci/verify-727-retry]
+permissions:
+  contents: read
+
+# Use fork pushes as PR 727 for the scheduler check. The evaluator below reads the actual PR YAML.
+# A retry uses the original SHA and must not displace the latest PR scan.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1'
+      && format('pr-{0}', 727)
+      || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Log the concurrency decision
+        env:
+          GROUP: >-
+            ${{ github.workflow }}-${{ github.event_name == 'push' && github.run_attempt == '1' && format('pr-{0}', 727) || format('run-{0}', github.run_id) }}
+          CANCEL: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
+          PR_NUMBER: '727'
+        run: |
+          set -euo pipefail
+          echo "event=$GITHUB_EVENT_NAME sha=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT group=$GROUP cancel=$CANCEL"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            test "$GROUP" = "$GITHUB_WORKFLOW-pr-$PR_NUMBER"
+            test "$CANCEL" = true
+          else
+            test "$GROUP" = "$GITHUB_WORKFLOW-run-$GITHUB_RUN_ID"
+            test "$CANCEL" = false
+          fi
+      - uses: actions/checkout@v6
+        with:
+          ref: a5cd3ef12475931e46394973e0b1980e4618390b
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the exact candidate and the scope of its diff
+        env:
+          BASE: 2e97a24ef6c11d842b573439f15ee904eba9c1b1
+          AFTER: a5cd3ef12475931e46394973e0b1980e4618390b
+          BEFORE: b63c4acaeb731d4d6dcc196c8ebfde148ff35a8b
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$AFTER"
+          test "$(git merge-base "$BASE" "$AFTER")" = "$BASE"
+          git diff --check "$BASE" "$AFTER"
+          git diff --check "$BEFORE" "$AFTER"
+          test "$(git diff --name-only "$BASE" "$AFTER")" = ".github/workflows/codeql-analysis.yml"
+          git diff "$BASE" "$AFTER" -- .github/workflows/codeql-analysis.yml
+          git status --porcelain
+      - name: Evaluate both versions with the Actions expression library
+        env:
+          BEFORE: b63c4acaeb731d4d6dcc196c8ebfde148ff35a8b
+          AFTER: a5cd3ef12475931e46394973e0b1980e4618390b
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/checks" --ignore-scripts --no-fund --no-audit @actions/expressions@0.3 yaml@2
+          npm list --prefix "$RUNNER_TEMP/checks" --depth=0
+          cat > "$RUNNER_TEMP/checks/check.mjs" <<'CHECK'
+          import assert from 'node:assert/strict';
+          import {execFileSync} from 'node:child_process';
+          import {parse} from 'yaml';
+          import {Lexer, Parser, Evaluator, data} from '@actions/expressions';
+
+          const path = '.github/workflows/codeql-analysis.yml';
+          const read = ref => parse(execFileSync('git', ['show', ref + ':' + path], {encoding:'utf8'}));
+          const old = read(process.env.BEFORE);
+          const next = read(process.env.AFTER);
+          const {concurrency: legacy, ...baseline} = old;
+          const {concurrency: current, ...rest} = next;
+          assert.deepEqual(rest, baseline);
+          const rule = /\$\{\{([\s\S]*?)\}\}/g;
+          function inspect(block, event_name, number, id, attempt) {
+            const event = number ? {pull_request:{number}, number} : {};
+            const github = {workflow:'CodeQL', event_name, event, run_id:String(id), run_attempt:String(attempt)};
+            const ctx = JSON.parse(JSON.stringify({github}), data.reviver);
+            const render = s => s.replace(rule, (_, source) => {
+              const lexer = new Lexer(source.trim());
+              const tree = new Parser(lexer.lex().tokens,['github'],[]).parse();
+              return new Evaluator(tree,ctx).evaluate().coerceString();
+            });
+            return {group:render(block.group), cancel:render(block['cancel-in-progress'])};
+          }
+          const simulate = (state, incoming) => {
+            const sameGroup = state.group.toLowerCase() === incoming.group.toLowerCase();
+            return {runningSurvives: !(sameGroup && incoming.cancel === 'true'), pendingSurvives: !sameGroup};
+          };
+          const pr = (c, n, id, attempt) => inspect(c,'pull_request',n,id,attempt);
+          const oldRetry = pr(legacy,727,5001,2);
+          const oldLatest = pr(legacy,727,5002,1);
+          const fail = simulate(oldLatest,oldRetry);
+          console.log('Before', oldLatest, oldRetry, fail);
+          assert.deepEqual(fail,{runningSurvives:false,pendingSurvives:false});
+          const first = pr(current,727,5001,1);
+          const latest = pr(current,727,5002,1);
+          const retry = pr(current,727,5001,2);
+          console.log('After',latest,retry,simulate(latest,retry));
+          assert.deepEqual(first,{group:'CodeQL-pr-727',cancel:'true'});
+          assert.deepEqual(first,latest);
+          assert.deepEqual(simulate(first,latest),fail);
+          assert.deepEqual(retry,{group:'CodeQL-run-5001',cancel:'false'});
+          assert.deepEqual(retry,pr(current,727,5001,3));
+          assert.notEqual(first.group,pr(current,728,5003,1).group);
+          assert.notEqual(retry.group,pr(current,727,5002,2).group);
+          for (const [target,incoming] of [[latest,retry],[retry,latest],[latest,oldRetry],[latest,pr(current,727,727,2)]]) {
+            assert.deepEqual(simulate(target,incoming),{runningSurvives:true,pendingSurvives:true});
+          }
+          for (const event of ['push','schedule']) {
+            for (const n of [1,2]) {
+              const a = inspect(current,event,null,6001,n);
+              const b = inspect(current,event,null,6002,n);
+              assert.deepEqual(a,{group:'CodeQL-run-6001',cancel:'false'});
+              assert.notEqual(a.group,b.group);
+              console.log(event,n,a,b);
+            }
+          }
+          console.log('PASS: original collision, ordinary supersession, same/different PRs, attempts 2/3, separate run IDs, numeric overlap, push and schedule. No other YAML settings changed.');
+          CHECK
+          node "$RUNNER_TEMP/checks/check.mjs"
