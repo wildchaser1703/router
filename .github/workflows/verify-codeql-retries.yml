@@ -27,3 +27,6 @@ jobs:
           echo "event=$GITHUB_EVENT_NAME sha=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT group=$GROUP cancel=$CANCEL"
           test "$GROUP" = "$GITHUB_WORKFLOW-push-$PR_NUMBER"
           test "$CANCEL" = true
+      - name: Keep the first attempt active for the overlap check
+        if: github.run_attempt == '1'
+        run: sleep 120
